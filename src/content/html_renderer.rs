@@ -20,7 +20,7 @@ impl ContentRenderer for HtmlRenderer {
         let link = content_file.link.clone();
         // The header is the same for HTML, but always living in an HTML comment block in the top of the file
         let (header, lines, maybe_line) = parse_texted_header(&content_file.file_path, content_file.raw_content.lines())?;
-        let (title, lines, _title_line) = parse_title_html(lines, maybe_line);
+        let (title, lines) = parse_title_html(lines, maybe_line);
         let content = extract_content(lines, &render_options);
 
         let rendered = match render_options {
@@ -70,6 +70,27 @@ mod tests {
     use crate::test_data::POST_DATA_HTML;
 
     use super::*;
+
+    #[test]
+    fn test_html_without_heading_preserves_body() {
+        let content_file = ContentFile {
+            link: "latest".to_string(),
+            file_path: PathBuf::from("updates/latest.htm"),
+            format: ContentFormat::Html,
+            raw_content: concat!(
+                "<!--\n",
+                "[DATE]: # (2026-11-01 21:00:00.000)\n",
+                "-->\n",
+                "{\"last_version\":\"0.6.0\"}\n",
+            )
+            .to_string(),
+        };
+
+        let content = HtmlRenderer::render(&content_file, RenderOptions::FullContent).unwrap();
+
+        assert!(content.title.is_empty());
+        assert_eq!(content.rendered, "{\"last_version\":\"0.6.0\"}\n");
+    }
 
     #[test]
     fn test_full_content_html() {

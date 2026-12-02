@@ -75,6 +75,7 @@ pub fn parse_texted_header<'a>(file_name: &Path, lines: Lines<'a>) -> io::Result
                 }
 
                 if line == "-->" {
+                    maybe_line = lines.next();
                     break;
                 }
             } else {
@@ -147,31 +148,30 @@ pub fn generate_header_from_file(file_name: &PathBuf) -> io::Result<ContentHeade
 }
 
 
-pub fn parse_title_html<'a>(lines: Lines<'a>, mut maybe_line: Option<&'a str>) -> (String, Lines<'a>, Option<&'a str>) {
+pub fn parse_title_html<'a>(
+    lines: Lines<'a>,
+    first_line: Option<&'a str>,
+) -> (String, impl Iterator<Item = &'a str>) {
     lazy_static! {
             static ref TITLE_REGEX : Regex = Regex::new(
                 r"<h[12]>(?P<title>.+)</h[12]>"
             ).unwrap();
         }
 
-    let mut lines = lines;
-    let title = loop {
-        if let Some(line) = maybe_line {
-            if let Some(title) = TITLE_REGEX.captures(line).and_then(|cap| {
-                cap.name("title").map(|v| v.as_str())
-            }) {
-                break title.to_string();
-            }
-        } else {
-            let title = "".to_string();
-            break title;
+    let body = first_line.into_iter().chain(lines);
+    let mut remaining = body.clone();
+    for line in remaining.by_ref() {
+        if let Some(title) = TITLE_REGEX.captures(line).and_then(|cap| cap.name("title")) {
+            return (title.as_str().to_string(), remaining);
         }
-        maybe_line = lines.next();
-    };
-    (title, lines, maybe_line)
+    }
+    (String::new(), body)
 }
 
-pub fn extract_content(lines: Lines, render_options: &RenderOptions) -> String {
+pub fn extract_content<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    render_options: &RenderOptions,
+) -> String {
     match render_options {
         RenderOptions::PreviewOnly(preview_opt, _img_prefix) => {
             let mut content = String::new();
