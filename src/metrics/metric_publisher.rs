@@ -14,7 +14,7 @@ pub struct MetricPublisher {
 impl MetricPublisher {
     pub fn new(base_path: &PathBuf) -> spdlog::Result<Self> {
         let pattern = pattern!("[SOR]{date} {time}.{millisecond}|{payload}[EOR]{eol}");
-        let fmt = Box::new(PatternFormatter::new(pattern));
+        let fmt = PatternFormatter::new(pattern);
 
         let daily: Arc<RotatingFileSink> = Arc::new(
             RotatingFileSink::builder()

@@ -18,8 +18,9 @@ use crate::view::{
 };
 use anyhow::Result;
 use chrono::Duration;
-use ntex::web;
-use ntex::web::HttpRequest;
+use ntex::http::{Request, Response};
+use ntex::web::{self, HttpRequest};
+use ntex::{ServiceFactory, SharedCfg};
 use ntex_files::NamedFile;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
@@ -32,6 +33,8 @@ struct AppState {
     metric_sender: MetricSender,
     comments: Option<CommentServices>,
 }
+
+type ServerState = web::AppState<Arc<AppState>>;
 
 struct CommentServices {
     stores: HashMap<String, CommentStore>,
@@ -59,11 +62,7 @@ fn html(result: std::io::Result<String>) -> web::HttpResponse {
     }
 }
 
-#[web::get("/{tail}*")]
-async fn configured_route(
-    req: HttpRequest,
-    app_state: web::types::State<Arc<AppState>>,
-) -> web::HttpResponse {
+async fn configured_route(app_state: &ServerState, (): (), req: HttpRequest) -> web::HttpResponse {
     // Split the raw path before decoding so an encoded slash stays in its segment.
     let path = req.path().trim_start_matches('/').trim_end_matches('/');
     let Ok(parts) = path
@@ -71,23 +70,23 @@ async fn configured_route(
         .map(|part| percent_decode_str(part).decode_utf8())
         .collect::<Result<Vec<_>, _>>()
     else {
-        return web::HttpResponse::NotFound().finish();
+        return web::HttpResponse::NotFound().build();
     };
     let parts: Vec<_> = parts.iter().map(|part| part.as_ref()).collect();
     let prefix = parts[0];
     let Some(route) = app_state.routes.definitions.get(prefix) else {
-        return web::HttpResponse::NotFound().finish();
+        return web::HttpResponse::NotFound().build();
     };
     let listing = matches!(route, RouteConfig::Postlist { .. });
     if listing {
         if parts.len() > 2 || parts.get(1).is_some_and(|tag| tag.is_empty()) {
-            return web::HttpResponse::NotFound().finish();
+            return web::HttpResponse::NotFound().build();
         }
     } else if !(2..=3).contains(&parts.len()) || !parts[1..].iter().all(|part| safe_segment(part)) {
-        return web::HttpResponse::NotFound().finish();
+        return web::HttpResponse::NotFound().build();
     }
     if !listing && !app_state.routes.files[prefix].contains_key(parts[1]) {
-        return web::HttpResponse::NotFound().finish();
+        return web::HttpResponse::NotFound().build();
     }
     if parts.len() == 3 {
         return match app_state
@@ -96,18 +95,18 @@ async fn configured_route(
             .and_then(NamedFile::open)
         {
             Ok(file) => file.into_response(&req),
-            Err(_) => web::HttpResponse::NotFound().finish(),
+            Err(_) => web::HttpResponse::NotFound().build(),
         };
     }
     if !req.path().ends_with('/') && !(prefix == "list" && listing && parts.len() == 1) {
         let mut location = format!("{}/", req.path());
         if let Some(query) = req.uri().query() {
             location.push('?');
-            location.push_str(query);
+            location.push_str(query.as_str());
         }
         return web::HttpResponse::TemporaryRedirect()
             .header("Location", location)
-            .finish();
+            .build();
     }
     let origin = get_origin(&req);
     match route {
@@ -159,7 +158,7 @@ async fn configured_route(
             let mut ranked_tags: Vec<_> = frequencies.into_iter().collect();
             ranked_tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let tags = ranked_tags.into_iter().map(|(tag, _)| tag).collect();
-            let query = QueryString::from(req.uri().query().unwrap_or_default());
+            let query = QueryString::from(req.query_string());
             let query_tag = query.get("tag").map(String::as_str);
             let path_tag = parts.get(1).copied();
             if let Some(tag) = path_tag.or(query_tag) {
@@ -223,18 +222,18 @@ async fn configured_route(
     })())
 }
 
-#[web::post("/{prefix}/{slug}/comment")]
 async fn post_comment(
+    app_state: &ServerState,
+    (): (),
     path: web::types::Path<(String, String)>,
     form: web::types::Form<CommentForm>,
-    app_state: web::types::State<Arc<AppState>>,
 ) -> web::HttpResponse {
     let (prefix, post_name) = path.into_inner();
     let Some(services) = app_state.comments.as_ref() else {
         return web::HttpResponse::NotFound().body("Comments are disabled");
     };
     let Some(store) = services.stores.get(&prefix) else {
-        return web::HttpResponse::NotFound().finish();
+        return web::HttpResponse::NotFound().build();
     };
     if !app_state
         .routes
@@ -275,8 +274,7 @@ async fn post_comment(
     }
 }
 
-#[web::get("/rss")]
-async fn rss(req: HttpRequest, app_state: web::types::State<Arc<AppState>>) -> web::HttpResponse {
+async fn rss(app_state: &ServerState, (): (), req: HttpRequest) -> web::HttpResponse {
     app_state.metric_sender.rss(get_origin(&req)).await;
     let config = app_state.config.read().unwrap();
     let Some(feed) = &config.rss_feed else {
@@ -298,27 +296,26 @@ async fn rss(req: HttpRequest, app_state: web::types::State<Arc<AppState>>) -> w
             .body(xml),
         Err(e) => {
             warn!("Error rendering RSS: {}", e);
-            web::HttpResponse::InternalServerError().finish()
+            web::HttpResponse::InternalServerError().build()
         }
     }
 }
 
-#[web::get("/public/{file_name}")]
 async fn public_files(
+    app_state: &ServerState,
+    (): (),
     path: web::types::Path<String>,
-    app_state: web::types::State<Arc<AppState>>,
-) -> Result<NamedFile, web::Error> {
+) -> Result<NamedFile, web::WebError<ServerState>> {
     if !safe_segment(&path) {
-        return Err(web::error::ErrorNotFound("File not found").into());
+        return Err(web::WebError::from_err(web::error::ErrorNotFound(
+            "File not found",
+        )));
     }
     let config = app_state.config.read().unwrap();
-    Ok(NamedFile::open(
-        config.paths.public_dir.join(path.into_inner()),
-    )?)
+    NamedFile::open(config.paths.public_dir.join(path.into_inner())).map_err(web::WebError::from_err)
 }
 
-#[web::get("/")]
-async fn index(req: HttpRequest, app_state: web::types::State<Arc<AppState>>) -> web::HttpResponse {
+async fn index(app_state: &ServerState, (): (), req: HttpRequest) -> web::HttpResponse {
     let origin: String = get_origin(&req);
     app_state.metric_sender.index(origin).await;
 
@@ -399,7 +396,7 @@ fn comment_feedback(req: &HttpRequest) -> (String, bool) {
     let Some(query) = req.uri().query() else {
         return (String::new(), false);
     };
-    let qs = QueryString::from(query);
+    let qs = QueryString::from(query.as_str());
     let posted = qs.get("comment_posted").map(|s| s.as_str()) == Some("1");
     let error = qs
         .get("comment_error")
@@ -414,7 +411,7 @@ fn comment_redirect(prefix: &str, post_name: &str, query: &str) -> web::HttpResp
             "Location",
             format!("{}?{}#comments", content_url(prefix, post_name), query),
         )
-        .finish()
+        .build()
 }
 
 fn get_origin(req: &web::HttpRequest) -> String {
@@ -480,19 +477,41 @@ pub async fn server_run(config: Config) -> Result<()> {
     let address = config.server.address.clone();
     let port = config.server.port;
     let state = make_state(config, routes, metric_sender)?;
-    web::HttpServer::new(move || {
-        web::App::new()
-            .state(state.clone())
-            .service(index)
-            .service(public_files)
-            .service(rss)
-            .service(post_comment)
-            .service(configured_route)
-    })
-    .bind((address, port))?
-    .run()
-    .await
-    .map_err(anyhow::Error::from)
+    web::HttpServer::new(async move |_| build_app(state.clone()))
+        .bind((address, port), SharedCfg::default())?
+        .run()
+        .await
+        .map_err(anyhow::Error::from)
+}
+
+fn build_app(
+    state: Arc<AppState>,
+) -> impl ServiceFactory<
+    (),
+    Request,
+    Res = Response,
+    Error = web::WebError<ServerState>,
+    InitError = ntex::error::Failure,
+> {
+    web::App::new()
+        .service(web::resource("/").guard(web::guard::Get()).to_with_state(index))
+        .service(
+            web::resource("/public/{file_name}")
+                .guard(web::guard::Get())
+                .to_with_state(public_files),
+        )
+        .service(web::resource("/rss").guard(web::guard::Get()).to_with_state(rss))
+        .service(
+            web::resource("/{prefix}/{slug}/comment")
+                .guard(web::guard::Post())
+                .to_with_state(post_comment),
+        )
+        .service(
+            web::resource("/{tail}*")
+                .guard(web::guard::Get())
+                .to_with_state(configured_route),
+        )
+        .build_with(web::AppState::new(state))
 }
 
 #[cfg(test)]
@@ -508,16 +527,7 @@ mod tests {
         let config = f.config();
         let routes = Routes::new(&config).unwrap();
         let state = make_state(config, routes, MetricHandler::no_op()).unwrap();
-        let app = test::init_service(
-            web::App::new()
-                .state(state)
-                .service(index)
-                .service(public_files)
-                .service(rss)
-                .service(post_comment)
-                .service(configured_route),
-        )
-        .await;
+        let app = test::init_service(build_app(state)).await;
         for (url, expected) in [
             ("/page/shared/", "page|Legacy page"),
             ("/view/shared/", "view|Legacy post"),
@@ -580,7 +590,7 @@ mod tests {
         config.defaults.page_size = 1;
         let routes = Routes::new(&config).unwrap();
         let state = make_state(config, routes, MetricHandler::no_op()).unwrap();
-        let app = test::init_service(web::App::new().state(state).service(configured_route)).await;
+        let app = test::init_service(build_app(state)).await;
         for (url, expected) in [
             ("/blog/", "ci/cd=/blog/ci%2Fcd/"),
             ("/blog/ci%2Fcd/", "Article=/article/shared/"),
@@ -613,7 +623,7 @@ mod tests {
         config.defaults.rendering_cache_enabled = false;
         let routes = Routes::new(&config).unwrap();
         let state = make_state(config, routes, MetricHandler::no_op()).unwrap();
-        let app = test::init_service(web::App::new().state(state).service(configured_route)).await;
+        let app = test::init_service(build_app(state)).await;
 
         std::fs::remove_file(f.root.join("docs/second.md")).unwrap();
         let response = test::call_service(
@@ -641,7 +651,7 @@ mod tests {
         }
         let routes = Routes::new(&config).unwrap();
         let state = make_state(config, routes, MetricHandler::no_op()).unwrap();
-        let app = test::init_service(web::App::new().state(state).service(configured_route)).await;
+        let app = test::init_service(build_app(state)).await;
         for (url, text) in [
             ("/tutorials/", "Images=/doc/images/"),
             ("/doc/html/", "HTML body"),
@@ -701,20 +711,12 @@ mod tests {
         let a: i32 = tokens[2].parse().unwrap();
         let b: i32 = tokens[4].parse().unwrap();
         let answer = if tokens[3] == "+" { a + b } else { a - b }.to_string();
-        let app = test::init_service(
-            web::App::new()
-                .state(state.clone())
-                .service(index)
-                .service(rss)
-                .service(post_comment)
-                .service(configured_route),
-        )
-        .await;
+        let app = test::init_service(build_app(state.clone())).await;
         let response = test::call_service(
             &app,
             test::TestRequest::post()
                 .uri("/article/shared/comment")
-                .set_form(&[
+                .form(&[
                     ("author", "Custom"),
                     ("body", "Custom comment"),
                     ("captcha_id", &challenge.id),
@@ -764,7 +766,7 @@ mod tests {
             &app,
             test::TestRequest::post()
                 .uri("/doc/shared/comment")
-                .set_form(&[("author", "Ada"), ("body", "Denied")])
+                .form(&[("author", "Ada"), ("body", "Denied")])
                 .to_request(),
         )
         .await;
@@ -778,8 +780,7 @@ mod tests {
             config.defaults.rendering_cache_enabled = enabled;
             let routes = Routes::new(&config).unwrap();
             let state = make_state(config, routes, MetricHandler::no_op()).unwrap();
-            let app =
-                test::init_service(web::App::new().state(state).service(configured_route)).await;
+            let app = test::init_service(build_app(state)).await;
             let response = test::call_service(
                 &app,
                 test::TestRequest::with_uri("/doc/shared/").to_request(),
@@ -821,13 +822,7 @@ mod tests {
         std::fs::remove_file(f.root.join("articles/newer.md")).unwrap();
         let routes = Routes::new(&config).unwrap();
         let state = make_state(config, routes, MetricHandler::no_op()).unwrap();
-        let app = test::init_service(
-            web::App::new()
-                .state(state)
-                .service(rss)
-                .service(configured_route),
-        )
-        .await;
+        let app = test::init_service(build_app(state)).await;
         for url in ["/blog/", "/blog/?page=999", "/rss"] {
             let response =
                 test::call_service(&app, test::TestRequest::with_uri(url).to_request()).await;

@@ -112,7 +112,7 @@ pub fn render_index(
 
 pub fn get_cur_page(req: HttpRequest) -> u32 {
     if let Some(query_str) = req.uri().query() {
-        let qs = QueryString::from(query_str);
+        let qs = QueryString::from(query_str.as_str());
         qs.get_page()
     } else {
         1
